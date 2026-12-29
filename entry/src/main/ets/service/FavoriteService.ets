@@ -41,6 +41,11 @@ import { JsonField } from '../utils/JsonField';
 const DOMAIN = 0x0000;
 const TAG = 'FavoriteService';
 
+interface PreferenceWrite {
+  key: string;
+  data: object[];
+}
+
 export class FavoriteService {
   /** Preferences 实例名 */
   private static readonly STORE_NAME = 'yellow_river_user_data';
@@ -217,10 +222,8 @@ export class FavoriteService {
       deviceId: DeviceIdentity.get()
     };
     FavoriteService.favoritesCache.push(fav);
-    FavoriteService.persist(FavoriteService.KEY_FAVORITES, FavoriteService.favoritesCache);
-    if (tomb !== null && FavoriteService.dropFavoriteTombstone(itemId)) {
-      FavoriteService.persist(FavoriteService.KEY_FAVORITE_TOMBSTONES, FavoriteService.favoriteTombstones);
-    }
+    const dropped: boolean = tomb !== null && FavoriteService.dropFavoriteTombstone(itemId);
+    FavoriteService.persistFavoriteChanges(true, dropped);
     SyncService.syncFavorite(fav); // M3.2 双写：上抛分布式 KV（降级时空操作）
     FavoriteService.notifyDataChanged();
     return true;
@@ -245,8 +248,7 @@ export class FavoriteService {
         deviceId: DeviceIdentity.get()
       };
       FavoriteService.upsertFavoriteTombstone(tomb);
-      FavoriteService.persist(FavoriteService.KEY_FAVORITES, FavoriteService.favoritesCache);
-      FavoriteService.persist(FavoriteService.KEY_FAVORITE_TOMBSTONES, FavoriteService.favoriteTombstones);
+      FavoriteService.persistFavoriteChanges(true, true);
       SyncService.syncFavoriteTombstone(tomb); // M6.3 双写：墓碑覆盖 KV 记录
       FavoriteService.notifyDataChanged();
     }
@@ -262,7 +264,7 @@ export class FavoriteService {
     fav.tags = FavoriteService.normalizeTags(tags);
     fav.updatedAt = nextUpdatedAt(fav.updatedAt, Date.now());
     fav.deviceId = DeviceIdentity.get(); // M1：记录真实最后写入设备
-    FavoriteService.persist(FavoriteService.KEY_FAVORITES, FavoriteService.favoritesCache);
+    FavoriteService.persistFavoriteChanges(true, false);
     SyncService.syncFavorite(fav); // M3.2 双写
     FavoriteService.notifyDataChanged();
     return true;
@@ -281,7 +283,7 @@ export class FavoriteService {
     fav.themeIds = FavoriteService.normalizeTags(themeIds);
     fav.updatedAt = nextUpdatedAt(fav.updatedAt, Date.now());
     fav.deviceId = DeviceIdentity.get(); // M1：记录真实最后写入设备
-    FavoriteService.persist(FavoriteService.KEY_FAVORITES, FavoriteService.favoritesCache);
+    FavoriteService.persistFavoriteChanges(true, false);
     SyncService.syncFavorite(fav); // M3.2 双写：themeIds 随收藏同步
     FavoriteService.notifyDataChanged();
     return true;
@@ -324,7 +326,7 @@ export class FavoriteService {
       }
     }
     if (affected.length > 0) {
-      FavoriteService.persist(FavoriteService.KEY_FAVORITES, FavoriteService.favoritesCache);
+      FavoriteService.persistFavoriteChanges(true, false);
       for (let i = 0; i < affected.length; i++) {
         SyncService.syncFavorite(affected[i]); // M3.2 双写：逐条上抛被更新的收藏
       }
@@ -374,7 +376,7 @@ export class FavoriteService {
       deviceId: DeviceIdentity.get()
     };
     FavoriteService.notesCache.push(note);
-    FavoriteService.persist(FavoriteService.KEY_NOTES, FavoriteService.notesCache);
+    FavoriteService.persistNoteChanges(true, false);
     SyncService.syncNote(note); // M3.2 双写：上抛分布式 KV（降级时空操作）
     FavoriteService.notifyDataChanged();
     return true;
@@ -390,7 +392,7 @@ export class FavoriteService {
     note.content = trimmed;
     note.updatedAt = nextUpdatedAt(note.updatedAt, Date.now());
     note.deviceId = DeviceIdentity.get(); // M1：记录真实最后写入设备
-    FavoriteService.persist(FavoriteService.KEY_NOTES, FavoriteService.notesCache);
+    FavoriteService.persistNoteChanges(true, false);
     SyncService.syncNote(note); // M3.2 双写
     FavoriteService.notifyDataChanged();
     return true;
@@ -411,8 +413,7 @@ export class FavoriteService {
         deviceId: DeviceIdentity.get()
       };
       FavoriteService.upsertNoteTombstone(tomb);
-      FavoriteService.persist(FavoriteService.KEY_NOTES, FavoriteService.notesCache);
-      FavoriteService.persist(FavoriteService.KEY_NOTE_TOMBSTONES, FavoriteService.noteTombstones);
+      FavoriteService.persistNoteChanges(true, true);
       SyncService.syncNoteTombstone(tomb); // M6.3 双写：墓碑覆盖 KV 记录
       FavoriteService.notifyDataChanged();
     }
@@ -535,12 +536,7 @@ export class FavoriteService {
         favChanged = true;
       }
     }
-    if (favChanged) {
-      FavoriteService.persist(FavoriteService.KEY_FAVORITES, FavoriteService.favoritesCache);
-    }
-    if (favTombChanged) {
-      FavoriteService.persist(FavoriteService.KEY_FAVORITE_TOMBSTONES, FavoriteService.favoriteTombstones);
-    }
+    FavoriteService.persistFavoriteChanges(favChanged, favTombChanged);
 
     let noteChanged: boolean = false;
     let noteTombChanged: boolean = false;
@@ -613,12 +609,7 @@ export class FavoriteService {
         noteChanged = true;
       }
     }
-    if (noteChanged) {
-      FavoriteService.persist(FavoriteService.KEY_NOTES, FavoriteService.notesCache);
-    }
-    if (noteTombChanged) {
-      FavoriteService.persist(FavoriteService.KEY_NOTE_TOMBSTONES, FavoriteService.noteTombstones);
-    }
+    FavoriteService.persistNoteChanges(noteChanged, noteTombChanged);
 
     if (favChanged || noteChanged) {
       FavoriteService.notifyDataChanged();
@@ -786,17 +777,50 @@ export class FavoriteService {
     return result;
   }
 
-  /** 整表序列化落盘（失败仅记日志，内存数据不受影响） */
-  private static persist(key: string, data: object[]): void {
-    const pref = FavoriteService.pref;
+  private static persistFavoriteChanges(changed: boolean, tombChanged: boolean): void {
+    const writes: PreferenceWrite[] = [];
+    if (changed) {
+      writes.push({ key: FavoriteService.KEY_FAVORITES, data: FavoriteService.favoritesCache });
+    }
+    if (tombChanged) {
+      writes.push({ key: FavoriteService.KEY_FAVORITE_TOMBSTONES, data: FavoriteService.favoriteTombstones });
+    }
+    FavoriteService.persist(writes);
+  }
+
+  private static persistNoteChanges(changed: boolean, tombChanged: boolean): void {
+    const writes: PreferenceWrite[] = [];
+    if (changed) {
+      writes.push({ key: FavoriteService.KEY_NOTES, data: FavoriteService.notesCache });
+    }
+    if (tombChanged) {
+      writes.push({ key: FavoriteService.KEY_NOTE_TOMBSTONES, data: FavoriteService.noteTombstones });
+    }
+    FavoriteService.persist(writes);
+  }
+
+  /** 记录与墓碑共用一次同步落盘；单个键写入失败时仍保存其余键。 */
+  private static persist(writes: PreferenceWrite[]): void {
+    const pref: preferences.Preferences | null = FavoriteService.pref;
     if (pref === null) {
       return;
     }
-    try {
-      pref.putSync(key, JSON.stringify(data));
-      pref.flushSync();
-    } catch (err) {
-      hilog.error(DOMAIN, TAG, 'persist %{public}s failed: %{public}s', key, JSON.stringify(err));
+    let dirty: boolean = false;
+    for (let i = 0; i < writes.length; i++) {
+      const write: PreferenceWrite = writes[i];
+      try {
+        pref.putSync(write.key, JSON.stringify(write.data));
+        dirty = true;
+      } catch (err) {
+        hilog.error(DOMAIN, TAG, 'persist %{public}s failed: %{public}s', write.key, JSON.stringify(err));
+      }
+    }
+    if (dirty) {
+      try {
+        pref.flushSync();
+      } catch (err) {
+        hilog.error(DOMAIN, TAG, 'flush preferences failed: %{public}s', JSON.stringify(err));
+      }
     }
   }
 
